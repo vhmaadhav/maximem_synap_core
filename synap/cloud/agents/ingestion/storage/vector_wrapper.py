@@ -1267,6 +1267,34 @@ class AsyncVectorWrapper:
         return await _run_chroma(self._provider.delete,
                                  self._namespace_for(scope, collection), ids)
 
+    async def delete_question_vectors(
+        self,
+        memory_ids: List[str],
+        scope: Scope,
+    ) -> None:
+        """Delete the HQE question vectors of the given memories.
+
+        Question IDs are deterministic: blake2b(f"{memory_id}|{question_index}").
+        Max 5 questions per memory (HQE_MAX_QUESTIONS_PER_MEMORY).
+        """
+        question_ids_to_delete = [
+            hashlib.blake2b(f"{memory_id}|{q_idx}".encode(), digest_size=16).hexdigest()
+            for memory_id in memory_ids
+            for q_idx in range(5)
+        ]
+        if not question_ids_to_delete:
+            return
+
+        try:
+            await _run_chroma(
+                self._provider.delete,
+                self._get_questions_namespace(scope),
+                question_ids_to_delete,
+            )
+        except Exception as e:
+            # Questions collection may not exist — non-fatal
+            logger.debug("Failed to delete HQE questions (collection may not exist): %s", e)
+
     async def delete_memory_vectors(
         self,
         memory_ids: List[str],
@@ -1295,30 +1323,7 @@ class AsyncVectorWrapper:
             logger.warning("Failed to delete from memories collection: %s", e)
 
         # 2. Delete associated HQE questions from questions collection.
-        # Question IDs are deterministic: blake2b(f"{memory_id}|{question_index}").
-        # Max 5 questions per memory (HQE_MAX_QUESTIONS_PER_MEMORY).
-        questions_namespace = self._get_questions_namespace(scope)
-        question_ids_to_delete = []
-        for memory_id in memory_ids:
-            for q_idx in range(5):  # Max 5 questions per memory
-                det_key = f"{memory_id}|{q_idx}"
-                det_id = hashlib.blake2b(det_key.encode(), digest_size=16).hexdigest()
-                question_ids_to_delete.append(det_id)
-
-        if question_ids_to_delete:
-            try:
-                await _run_chroma(
-                    self._provider.delete,
-                    questions_namespace,
-                    question_ids_to_delete,
-                )
-                logger.debug(
-                    "Deleted %d potential HQE question vectors for %d superseded memories",
-                    len(question_ids_to_delete), len(memory_ids),
-                )
-            except Exception as e:
-                # Questions collection may not exist — non-fatal
-                logger.debug("Failed to delete HQE questions (collection may not exist): %s", e)
+        await self.delete_question_vectors(memory_ids, scope)
 
         return deleted
 

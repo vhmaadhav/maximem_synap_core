@@ -1396,8 +1396,18 @@ async def update_memory(
     scope = _scope_of_stored_row(auth, client_uuid, existing_row)
     resolved_memory_type = request.document_type or existing_row.memory_type
 
+    # The hypothetical questions were written from the OLD text and carry a copy
+    # of it. Dropped first, so they go even if the re-embedding below fails.
+    try:
+        vector_provider = providers.get("vector")
+        if vector_provider:
+            await vector_provider.delete_question_vectors([memory_id], scope)
+    except Exception as e:
+        logger.warning("Question vector cleanup failed for memory %s (non-fatal): %s", memory_id, e)
+
     try:
         import asyncio as _asyncio
+        from synap.cloud.agents.ingestion.storage.vector_wrapper import _scope_metadata
         from synap.providers.vector.models import VectorDocument
         from datetime import datetime as _dt, timezone as _tz
 
@@ -1406,20 +1416,23 @@ async def update_memory(
         if embedding_provider and vector_provider:
             new_embedding = await embedding_provider.embed(content_text)
             namespace = vector_provider._get_namespace(scope)
+            # Start from what the document already says about itself (source,
+            # dates, entities, temporal fields): an edit changes only the text.
+            stored = await _asyncio.to_thread(
+                vector_provider._provider.get_metadata, namespace, [memory_id])
+            metadata = stored.get(memory_id) or {
+                **_scope_metadata(scope),
+                "confidence": existing_row.confidence,
+                "category": existing_row.category,
+                "subcategory": existing_row.subcategory,
+            }
+            metadata["memory_type"] = resolved_memory_type
+            metadata["updated_at"] = _dt.now(_tz.utc).isoformat()
             doc = VectorDocument(
                 id=memory_id,
                 embedding=new_embedding,
-                metadata={
-                    "client_id": str(scope.client_id),
-                    "instance_id": str(scope.instance_id),
-                    "customer_id": str(scope.customer_id),
-                    "user_id": str(scope.user_id) if scope.user_id else None,
-                    "memory_type": resolved_memory_type,
-                    "confidence": existing_row.confidence,
-                    "category": existing_row.category,
-                    "subcategory": existing_row.subcategory,
-                    "updated_at": _dt.now(_tz.utc).isoformat(),
-                },
+                # ChromaDB rejects None values.
+                metadata={k: v for k, v in metadata.items() if v is not None},
                 content=content_text,
             )
             await _asyncio.to_thread(vector_provider._provider.upsert, namespace, [doc])
